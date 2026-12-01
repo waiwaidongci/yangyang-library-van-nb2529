@@ -80,4 +80,37 @@ curl --fail http://127.0.0.1:18296/api/auth/login \
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 
+## 错箱率抽查（回电席位抢占）
+
+开班时按箱对直送便笺做简单随机无放回抽样，**样本与每张便笺的抽中机会 π 当场锁定**（π=样本量/箱内件数），权重 w=1/π，按箱加权估算错箱率。回电席位由抽查与急件共用，规则如下：
+
+- 抽查样本占席后处于 `seated`（未确认拨号，席位不稳固）；`POST .../slips/{id}/dial` 确认拨号后转为 `dialing`，席位稳固，不可再被挤。
+- 急件 `POST .../urgents` 登记：有空席直接占用；满席时挤下**最晚占席且尚未确认拨号**的抽查样本（`bumped`），并登记 `bump_count`。全部席位均已确认拨号时返回 `no_preemptable_seat`。
+- 急件登记与确认拨号可同时提交，事务先对班次行加 `FOR UPDATE` 行锁串行化，**先入账者生效**；急件唯一键与状态判断保证**重试不重复占席**。
+- 空号、没接通、被挤下、关班仍未占席均算未核。估算区间：未核按**全对**给出下界、按**全错**给出上界；已核实样本另给点估计（仅核错/已核总数的加权比）。
+- 被挤下样本需先 `POST .../slips/{id}/retry` 重新排队占席，才能再拨号核实。
+- `POST .../close` 关班（reviewer）：残留未结论样本统一记为 `unseated` 未核，随后可按班回读原样本、核实情况和各箱错箱率区间。
+
+接口前缀 `/api/inspection/shifts`：
+
+| 方法与路径 | 角色 | 用途 |
+|---|---|---|
+| `POST /` | analyst | 开班：提交各箱件数、样本量、便笺编号与席位容量，锁定样本 |
+| `GET /`、`GET /{id}` | 登录用户 | 班次列表 / 详情（关班后含 `estimate` 各箱区间） |
+| `GET /{id}/slips`、`GET /{id}/urgents` | 登录用户 | 回读原样本与核实情况、急件占席记录 |
+| `POST /{id}/slips/{slip_id}/dial` | analyst | 确认拨号，稳固席位 |
+| `POST /{id}/urgents` | analyst | 登记急件（空席直入或挤下未确认抽查），按 `urgent_key` 幂等 |
+| `POST /{id}/urgents/{urgent_id}/complete` | analyst | 完成急件、释放席位并自动补席 |
+| `POST /{id}/slips/{slip_id}/verify` | analyst | 登记错/对或空号、没接通 |
+| `POST /{id}/slips/{slip_id}/retry` | analyst | 被挤下样本重新排队占席 |
+| `POST /{id}/close` | reviewer | 关班并产出各箱错箱率区间 |
+
+测试（无需 Docker/Postgres/Redis，领域逻辑用纯函数，服务层用 SQLite 等价 DDL；本地需另装 `pytest` 与 `httpx`）：
+
+```bash
+cd backend && python3 -I -m pytest tests/ -q
+```
+
+测试覆盖：抽样确定性与抽中机会、加权上下界闭合、席位抢占与拨号稳固、并发先入账且不超卖、急件/拨号重试幂等、核实状态机、关班区间回读。
+
 License: MIT
